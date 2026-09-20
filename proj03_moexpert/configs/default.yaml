@@ -1,0 +1,29 @@
+# MoExpert Default Configuration
+model:
+  in_channels: 6
+  n_classes: 6
+  n_experts: 6
+  backbone_dim: 128
+  expert_hidden: 64
+  top_k: 2
+  gate_noise: 0.1
+
+training:
+  lr: 0.0005
+  weight_decay: 0.0001
+  epochs: 60
+  batch_size: 128
+  patience: 12
+  grad_clip: 1.0
+
+loss:
+  cls_weight: 1.0
+  balance_weight: 0.1
+  diversity_weight: 0.05
+
+data:
+  window_size: 128
+  step_size: 64
+  target_fs: 50
+  min_label_purity: 0.7
+  n_folds: 5

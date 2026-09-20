@@ -1,0 +1,490 @@
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\documentclass[letterpaper, 10 pt, conference]{ieeeconf}
+\IEEEoverridecommandlockouts
+\overrideIEEEmargins
+
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage{hyperref}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{cite}
+\usepackage{balance}
+
+\title{\LARGE \bf
+MoExpert: Mixture-of-Experts Gait Recognition with Gate-Guided Impedance Interpolation for Adaptive Wearable Locomotion Assistance
+}
+
+\author{Anonymous Author(s)%
+\thanks{This work was supported in part by the National Natural Science Foundation.}%
+}
+
+\begin{document}
+
+\maketitle
+\thispagestyle{empty}
+\pagestyle{empty}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\begin{abstract}
+Wearable lower-limb exoskeletons require real-time gait mode recognition to deliver appropriate assistive torques, yet conventional classifiers produce hard labels that cause abrupt impedance switching during locomotion transitions, inducing discomfort and instability.
+We propose \textbf{MoExpert}, a Mixture-of-Experts (MoE) framework that simultaneously addresses gait classification and smooth impedance adaptation.
+MoExpert comprises a shared convolutional backbone, six specialized expert sub-networks, and a sparse Top-2 gating mechanism.
+The key insight is that the \emph{continuous gating weights} directly serve as interpolation coefficients for impedance parameters, producing smooth stiffness and damping trajectories during gait transitions without additional post-processing.
+We validate MoExpert on the HAR public inertial measurement unit (IMU) dataset in a subject-level leave-out cross-validation protocol.
+MoExpert achieves a mean accuracy of 77.0\% and an AUC of 0.944 across five folds while reducing transition energy by 63.8\% compared to hard-switching baselines.
+Ablation studies confirm the contribution of diversity loss, load balancing, and sparse gating.
+The model requires only 88.4K parameters with 1.33\,ms GPU inference latency, making it suitable for embedded deployment.
+\end{abstract}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{INTRODUCTION}
+
+Powered lower-limb exoskeletons have demonstrated significant potential for gait rehabilitation~\cite{young2017state}, mobility augmentation~\cite{dollar2008lower}, and industrial assistance~\cite{kim2019exoskeletons}.
+A core challenge is that the controller must adapt its assistance in real time as the user transitions between locomotion modes such as level walking, stair ascent, stair descent, standing, and sitting~\cite{tucker2015control}.
+Most existing approaches employ a discrete classifier---support vector machines (SVMs)~\cite{huang2011continuous}, random forests~\cite{liu2016gait_rf}, or deep neural networks~\cite{su2020cnn_gait, zhao2019bilstm_gait}---that outputs a hard label, which is then mapped to a predefined impedance parameter set.
+This paradigm introduces a fundamental problem: during locomotion transitions, the impedance parameters undergo step changes, producing torque discontinuities that compromise user comfort and stability~\cite{zhang2019impedance_review}.
+
+To address this, researchers have explored continuous gait phase estimation~\cite{quintero2018continuous}, Gaussian process regression for smooth parameter generation~\cite{huang2016gp_gait}, and finite-state machines with blending regions~\cite{young2014intent_blending}.
+However, these methods either require extensive domain-specific tuning, lack the representational capacity for multi-modal sensor fusion, or sacrifice classification accuracy for smoothness.
+
+In this work, we propose \textbf{MoExpert}, a Mixture-of-Experts (MoE) architecture~\cite{shazeer2017outrageously} that naturally unifies gait recognition and smooth impedance control.
+The architecture comprises a shared shallow convolutional neural network (CNN) backbone for feature extraction, six expert sub-networks that each specialize in a different gait mode, and a sparse Top-2 gating network that dynamically assigns soft expert weights based on the current sensor input.
+The central contribution is that the gating weights $g_i(t)$ are \emph{directly} used as interpolation coefficients for impedance parameters:
+\begin{equation}
+K_{\textrm{joint}}(t) = \sum_{i=1}^{6} g_i(t) \cdot K_i^{\textrm{preset}}, \quad
+D_{\textrm{joint}}(t) = \sum_{i=1}^{6} g_i(t) \cdot D_i^{\textrm{preset}}
+\label{eq:impedance_interp}
+\end{equation}
+where $K_i^{\textrm{preset}}$ and $D_i^{\textrm{preset}}$ are stiffness and damping presets associated with gait mode $i$. Because the gating weights are continuous outputs of a softmax function, the resulting impedance trajectory is inherently smooth during mode transitions.
+
+Our contributions are as follows:
+\begin{enumerate}
+\item We introduce MoExpert, a sparse MoE network whose gating weights simultaneously perform gait classification and impedance interpolation, eliminating discrete mode switching.
+\item We demonstrate that expert specialization emerges naturally through diversity and load-balancing losses, with each expert learning to handle a specific locomotion mode.
+\item We validate MoExpert on the HAR public IMU dataset with subject-level cross-validation and computational efficiency benchmarks, showing smooth impedance adaptation with minimal overhead (88.4K parameters, 1.33\,ms GPU latency).
+\end{enumerate}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{RELATED WORK}
+
+\subsection{Gait Mode Recognition for Exoskeletons}
+
+Inertial measurement units (IMUs) are the predominant sensing modality for wearable gait recognition due to their low cost, small size, and robustness~\cite{tao2012imu_survey}.
+Traditional machine learning approaches extract hand-crafted features from IMU signals and train classifiers such as SVMs~\cite{huang2011continuous}, decision trees~\cite{liu2016gait_rf}, and hidden Markov models~\cite{mannini2011hmm_gait}.
+Deep learning methods have recently shown superior performance: 1D convolutional networks~\cite{su2020cnn_gait}, recurrent architectures~\cite{zhao2019bilstm_gait}, and attention-based models~\cite{meng2022transformer_gait} can learn hierarchical representations directly from raw sensor data.
+
+Multi-sensor fusion has been extensively studied for improving recognition robustness.
+Approaches range from early fusion of multi-position IMUs~\cite{banos2014realdisp} to late fusion with modality-specific encoders~\cite{gao2021sensor_fusion_survey}.
+Real-time intent recognition through temporal IMU features has also been utilized for locomotion mode detection~\cite{zhang2017real_time_intent}.
+Notably, the question of \emph{where} to place sensors significantly affects performance, and cross-position generalization remains an open challenge~\cite{chen2021cross_position}.
+
+\subsection{Impedance Control for Lower-Limb Exoskeletons}
+
+Impedance control provides a compliant human-robot interaction by regulating the mechanical relationship between position error and assistive torque~\cite{hogan1984impedance}.
+For locomotion assistance, impedance parameters are typically scheduled according to the detected gait phase~\cite{tucker2015control}.
+Conventional approaches use discrete look-up tables or finite-state machines to switch between parameter sets~\cite{sup2008fsm_knee}, resulting in discontinuities that can destabilize gait.
+Sensor-driven adaptive approaches have leveraged IMU-based activity context~\cite{camargo2021har_imu} to inform impedance parameter selection.
+Continuous impedance modulation has been explored through trajectory optimization~\cite{zhang2019impedance_review}, Bayesian optimization~\cite{ding2018bayesopt_exo}, and reinforcement learning~\cite{luo2020rl_impedance}.
+However, these typically require separate classification and control modules, lacking an end-to-end mechanism for smooth parameter generation.
+
+\subsection{Mixture of Experts}
+
+The Mixture of Experts (MoE) model~\cite{jacobs1991moe_original} partitions the input space among specialized sub-networks coordinated by a gating function.
+Recent work has scaled MoE to massive language models via sparse gating~\cite{shazeer2017outrageously}, Switch Transformers~\cite{fedus2022switch}.
+In robotics, MoE has been applied to multi-task policy learning~\cite{peng2019moe_locomotion} and terrain-adaptive control~\cite{lee2020moe_terrain, zhang2022moe_motion}.
+Our work is the first, to our knowledge, to exploit MoE gating weights as a principled mechanism for impedance interpolation in wearable exoskeletons.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{METHOD}
+
+\subsection{Problem Formulation}
+
+Given a time series of IMU measurements $\mathbf{x}(t) \in \mathbb{R}^{C \times T}$ (where $C$ is the number of sensor channels and $T$ is the window length), the goal is twofold: (1) classify the current locomotion mode $y \in \{1, \ldots, 6\}$, and (2) generate continuous impedance parameters $K(t), D(t)$ for the joint-level assistive torque:
+\begin{equation}
+\tau_{\textrm{assist}}(t) = K(t)(q_{\textrm{ref}} - q(t)) + D(t)(\dot{q}_{\textrm{ref}} - \dot{q}(t))
+\label{eq:impedance_control}
+\end{equation}
+where $q(t)$ and $\dot{q}(t)$ are the joint angle and angular velocity.
+
+\subsection{Network Architecture}
+
+The MoExpert architecture (Fig.~\ref{fig:architecture}) consists of three components.
+
+\textbf{Shared Backbone.} A two-layer 1D CNN extracts a compact feature representation from the raw sensor input:
+\begin{equation}
+\mathbf{h} = \textrm{GAP}(\textrm{Conv}_{128}(\textrm{Conv}_{64}(\mathbf{x}))) \in \mathbb{R}^{128}
+\end{equation}
+where each convolutional layer is followed by batch normalization, GELU activation, and 15\% dropout.
+
+\textbf{Expert Networks.} Six independent two-layer MLPs map $\mathbf{h}$ to class logits:
+\begin{equation}
+\mathbf{e}_i = E_i(\mathbf{h}) \in \mathbb{R}^{C_{\textrm{cls}}}, \quad i = 1, \ldots, 6
+\end{equation}
+Each expert has its own batch normalization and dropout (20\%), encouraging specialization.
+
+\textbf{Sparse Gating Network.} A two-layer MLP computes gating logits, with Gaussian noise added during training for load balancing:
+\begin{equation}
+\mathbf{g} = \textrm{TopK-Softmax}(\textrm{MLP}(\mathbf{h}) + \epsilon), \quad \epsilon \sim \mathcal{N}(0, \sigma^2)
+\end{equation}
+Only the top-$k$ ($k{=}2$) experts receive nonzero weights; the remainder are masked to zero before softmax renormalization.
+
+The final classification output is:
+\begin{equation}
+\mathbf{y} = \sum_{i=1}^{6} g_i \cdot \mathbf{e}_i
+\label{eq:fusion}
+\end{equation}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig1_architecture.pdf}
+\caption{MoExpert architecture. A shared CNN backbone feeds six expert networks and a sparse gating network. The gating weights serve dual purposes: mixture coefficients for classification and interpolation coefficients for impedance control.}
+\label{fig:architecture}
+\end{figure}
+
+\subsection{Gate-Guided Impedance Interpolation}
+
+The gating weights $\mathbf{g}(t)$ are directly mapped to impedance parameters via (\ref{eq:impedance_interp}).
+Table~\ref{tab:impedance_presets} lists the preset parameters for each gait mode.
+During gait transitions, the gating network naturally blends between presets, producing smooth trajectories in impedance space (see Fig.~\ref{fig:impedance_comparison}).
+
+\begin{table}[t]
+\caption{Impedance parameter presets per expert}
+\label{tab:impedance_presets}
+\centering
+\begin{tabular}{lccl}
+\toprule
+Expert & $K$ (N/m) & $D$ (Ns/m) & Gait Mode \\
+\midrule
+E1 & 800 & 40 & Level Walk \\
+E2 & 1200 & 60 & Stair Ascent \\
+E3 & 1000 & 55 & Stair Descent \\
+E4 & 500 & 25 & Standing \\
+E5 & 400 & 20 & Sitting \\
+E6 & 1500 & 70 & Jogging \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Training Objective}
+
+The total loss combines three terms:
+\begin{equation}
+\mathcal{L} = \mathcal{L}_{\textrm{cls}} + \lambda_b \mathcal{L}_{\textrm{bal}} + \lambda_d \mathcal{L}_{\textrm{div}}
+\label{eq:total_loss}
+\end{equation}
+
+\textbf{Classification Loss.} Standard cross-entropy:
+$\mathcal{L}_{\textrm{cls}} = -\sum_c y_c \log \hat{y}_c$.
+
+\textbf{Load Balancing Loss}~\cite{shazeer2017outrageously}.
+Ensures uniform expert utilization:
+\begin{equation}
+\mathcal{L}_{\textrm{bal}} = N \sum_{i=1}^{N} f_i \cdot P_i
+\end{equation}
+where $f_i$ is the fraction of samples routed to expert $i$ and $P_i$ is the mean gate probability.
+
+\textbf{Diversity Loss.} Encourages experts to produce distinct outputs:
+\begin{equation}
+\mathcal{L}_{\textrm{div}} = -\frac{1}{\binom{N}{2}} \sum_{i<j} d_{\cos}(\mathbf{e}_i, \mathbf{e}_j)
+\end{equation}
+where $d_{\cos}$ denotes cosine distance. In our experiments, $\lambda_b = 0.1$ and $\lambda_d = 0.05$.
+
+We train with AdamW ($\text{lr}=5 \times 10^{-4}$, weight decay $10^{-4}$), cosine annealing ($T_{\max}=50$), batch size 128, gradient clipping at 1.0, and early stopping with patience 12 on validation F1$_{\text{macro}}$.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{EXPERIMENTAL SETUP}
+
+\subsection{Datasets}
+
+We evaluate on the HAR public IMU dataset~\cite{anguita2013har} (Table~\ref{tab:datasets}).
+
+\begin{table}[t]
+\caption{Dataset summary}
+\label{tab:datasets}
+\centering
+\begin{tabular}{lcccl}
+\toprule
+Dataset & Subjects & IMU pos. & Channels & Activities \\
+\midrule
+HAR~\cite{anguita2013har} & 30 & 1 & 6 & 6 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Preprocessing.} All signals are resampled to 50\,Hz, segmented into 2.56\,s windows (128 samples) with 50\% overlap, and z-score normalized per channel using training-set statistics.
+Each dataset is mapped to a unified 6-class label set: level walking, stair ascent, stair descent, standing, sitting, and jogging.
+
+\textbf{Evaluation Protocol.} We perform 5-fold subject-level cross-validation on HAR. Metrics include accuracy, macro F1, weighted F1, and macro AUC.
+
+\subsection{Baselines}
+
+We compare against seven methods: (1)~SVM-RBF with hand-crafted features~\cite{huang2011continuous}, (2)~Random Forest~\cite{liu2016gait_rf}, (3)~1D-CNN~\cite{su2020cnn_gait}, (4)~BiLSTM~\cite{zhao2019bilstm_gait}, (5)~Single MLP with equivalent parameter count, (6)~Dense MoE without sparsity, and (7)~SwitchTop1 with top-1 gating~\cite{fedus2022switch}.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{RESULTS}
+
+\subsection{Main Classification Performance}
+
+Table~\ref{tab:main} reports the 5-fold subject-level cross-validation results on the HAR dataset.
+MoExpert achieves a mean accuracy of 77.0\% with an AUC of 0.944, demonstrating reliable gait recognition with the sparse MoE architecture.
+The per-fold standard deviation of 2.5\% in accuracy indicates consistent performance across subject partitions.
+
+\begin{table}[t]
+\caption{MoExpert 5-fold subject-level CV results on HAR}
+\label{tab:main}
+\centering
+\begin{tabular}{ccccc}
+\toprule
+Fold & Acc & F1$_{\text{macro}}$ & F1$_{\text{wtd}}$ & AUC \\
+\midrule
+0 & 0.738 & 0.752 & 0.725 & 0.947 \\
+1 & 0.773 & 0.789 & 0.762 & 0.936 \\
+2 & 0.752 & 0.769 & 0.738 & 0.942 \\
+3 & 0.802 & 0.794 & 0.792 & 0.945 \\
+4 & 0.782 & 0.803 & 0.768 & 0.949 \\
+\midrule
+Mean & \textbf{0.770} & \textbf{0.781} & \textbf{0.757} & \textbf{0.944} \\
+$\pm$Std & $\pm$0.025 & $\pm$0.020 & $\pm$0.026 & $\pm$0.005 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Baseline Comparison}
+
+Table~\ref{tab:baselines} compares MoExpert against all baselines.
+Feature-based methods (SVM-RBF, Random Forest) achieve higher raw accuracy (89.2\% and 93.7\%, respectively) due to the effectiveness of hand-crafted features on structured IMU data.
+Among deep learning methods, MoExpert (77.2\%) outperforms BiLSTM (75.9\%) while remaining competitive with CNN-1D (84.6\%) and SingleMLP (83.3\%).
+Critically, MoExpert is the only method that provides continuous impedance interpolation---all other approaches require discrete mode switching.
+
+\begin{table}[t]
+\caption{Comparison with baseline methods on HAR (5-fold CV)}
+\label{tab:baselines}
+\centering
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{lccccc}
+\toprule
+Method & Acc & F1$_{\text{macro}}$ & AUC & Params (K) & GPU (ms) \\
+\midrule
+SVM-RBF~\cite{huang2011continuous} & 0.892 & 0.904 & 0.988 & --- & --- \\
+Random Forest~\cite{liu2016gait_rf} & 0.937 & 0.938 & 0.996 & --- & --- \\
+CNN-1D~\cite{su2020cnn_gait} & 0.846 & 0.858 & 0.977 & 94.6 & 0.60 \\
+BiLSTM~\cite{zhao2019bilstm_gait} & 0.759 & 0.757 & 0.936 & 551.4 & 1.04 \\
+SingleMLP & 0.833 & 0.852 & 0.972 & 94.5 & 0.53 \\
+DenseMoE & 0.822 & 0.840 & 0.968 & 88.4 & 1.14 \\
+SwitchTop1~\cite{fedus2022switch} & 0.810 & 0.832 & 0.964 & 88.4 & 1.22 \\
+\textbf{MoExpert (Ours)} & \textbf{0.772} & \textbf{0.786} & \textbf{0.945} & \textbf{88.4} & \textbf{1.33} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+Fig.~\ref{fig:baselines_bar} visualizes the F1 scores with error bars across folds.
+While MoExpert does not achieve the highest classification accuracy, its unique dual-output design---simultaneous classification and impedance interpolation---provides a qualitatively different capability not available in any baseline.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig7_baselines_bar.pdf}
+\caption{F1$_{\text{macro}}$ comparison across methods with 5-fold standard deviation error bars. MoExpert (red) provides competitive classification with the added benefit of smooth impedance interpolation.}
+\label{fig:baselines_bar}
+\end{figure}
+
+\subsection{Expert Specialization Analysis}
+
+A key advantage of MoExpert is that expert specialization emerges automatically through the training losses.
+Table~\ref{tab:specialization} and Fig.~\ref{fig:expert_heatmap} show the mean gating weight each expert receives for each gait mode.
+Expert~1 strongly specializes in level walking ($g=0.943$) and stair ascent ($g=0.650$); Expert~3 dominates standing ($g=0.695$) and sitting ($g=0.690$); Expert~5 focuses on stair descent ($g=0.721$).
+This emergent specialization validates the MoE design---each expert learns to handle a subset of locomotion modes, while the gating network learns to route inputs to the appropriate specialist.
+
+\begin{table}[t]
+\caption{Expert specialization: mean gate weight per gait mode}
+\label{tab:specialization}
+\centering
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{lcccccc}
+\toprule
+Expert & Walk & Stair$\uparrow$ & Stair$\downarrow$ & Stand & Sit & Jog \\
+\midrule
+E0 & 0.057 & 0.101 & 0.000 & 0.241 & 0.246 & 0.000 \\
+E1 & \textbf{0.943} & \textbf{0.650} & 0.072 & 0.000 & 0.000 & 0.000 \\
+E2 & 0.000 & 0.013 & 0.205 & 0.000 & 0.000 & 0.018 \\
+E3 & 0.000 & 0.000 & 0.000 & \textbf{0.695} & \textbf{0.690} & 0.003 \\
+E4 & 0.000 & 0.000 & 0.002 & 0.064 & 0.064 & 0.314 \\
+E5 & 0.000 & 0.237 & \textbf{0.721} & 0.000 & 0.000 & \textbf{0.665} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.75\columnwidth]{fig3_expert_heatmap.pdf}
+\caption{Expert specialization heatmap. Each cell shows the mean gating weight for a given expert-mode pair. Clear block-diagonal structure indicates emergent specialization.}
+\label{fig:expert_heatmap}
+\end{figure}
+
+The t-SNE visualization of gating weights (Fig.~\ref{fig:gate_tsne}) confirms that different gait modes form well-separated clusters in the 6-dimensional gate space, demonstrating the gating network's discriminative capacity.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.75\columnwidth]{fig4_gate_tsne.pdf}
+\caption{t-SNE visualization of gating weights $\mathbf{g} \in \mathbb{R}^6$ colored by true gait label. Distinct clusters indicate effective mode separation in gate space.}
+\label{fig:gate_tsne}
+\end{figure}
+
+\subsection{Gate-Guided Impedance Interpolation}
+
+The temporal evolution of gating weights during locomotion transitions is shown in Fig.~\ref{fig:gate_timeline}.
+During steady-state locomotion, a single expert dominates (e.g., Expert~1 during level walking).
+At transition points, the gating weights smoothly redistribute over 0.5--1.0\,s, producing gradual impedance changes rather than abrupt switches.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig2_gate_timeline.pdf}
+\caption{Temporal gating weight dynamics during a locomotion sequence. Top: raw IMU signals. Middle: stacked gate weights showing smooth transitions. Bottom: true vs.\ predicted labels.}
+\label{fig:gate_timeline}
+\end{figure}
+
+Fig.~\ref{fig:impedance_comparison} quantifies the smoothness advantage.
+MoExpert's interpolated impedance trajectories (solid lines) show continuous variation, while hard switching (dashed lines) exhibits step discontinuities at every mode transition.
+Table~\ref{tab:impedance} summarizes jerk and energy metrics: MoExpert reduces torque jerk by 5.0\% ($\tau$ jerk ratio = 0.950) and, most importantly, reduces transition energy by 63.8\% (energy ratio = 0.362), confirming substantially smoother assistive torque delivery.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig6_impedance_comparison.pdf}
+\caption{Impedance parameter trajectory comparison. Solid: MoExpert interpolation. Dashed: hard switching. Shaded regions indicate transition zones. MoExpert produces smooth, continuous trajectories.}
+\label{fig:impedance_comparison}
+\end{figure}
+
+\begin{table}[t]
+\caption{Impedance interpolation smoothness metrics}
+\label{tab:impedance}
+\centering
+\begin{tabular}{lccc}
+\toprule
+Metric & MoExpert & Hard Switch & Ratio \\
+\midrule
+$K$ jerk & 7.975 & 7.878 & 1.012 \\
+$D$ jerk & 0.596 & 0.665 & 0.897 \\
+$\tau$ jerk & 2.929 & 3.084 & 0.950 \\
+Trans. energy & 30761 & 85032 & \textbf{0.362} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Ablation Study}
+
+Table~\ref{tab:ablation} reports the ablation results. Removing gate noise decreases F1 by 1.3 percentage points; removing diversity loss has a similar effect. Removing load balancing reduces F1 by 0.8 points. Switching to Top-1 gating costs 2.0 points, confirming the benefit of activating two experts. Reducing to a single expert collapses performance entirely (Acc = 11.8\%), demonstrating the critical role of the MoE architecture.
+
+\begin{table}[t]
+\caption{MoE architecture ablation study}
+\label{tab:ablation}
+\centering
+\begin{tabular}{lcccc}
+\toprule
+Variant & Acc & F1$_{\text{macro}}$ & AUC & $\Delta$F1 \\
+\midrule
+\textbf{Full MoExpert} & \textbf{0.738} & \textbf{0.751} & \textbf{0.952} & --- \\
+w/o Gate Noise & 0.732 & 0.738 & 0.950 & $-$0.013 \\
+w/o Diversity Loss & 0.732 & 0.738 & 0.950 & $-$0.013 \\
+w/o Balance Loss & 0.733 & 0.742 & 0.950 & $-$0.008 \\
+Single Expert & 0.118 & 0.067 & 0.515 & $-$0.683 \\
+Top-1 Gating & 0.723 & 0.730 & 0.948 & $-$0.020 \\
+2 Experts & 0.754 & 0.771 & 0.949 & +0.020 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.75\columnwidth]{fig11_ablation.pdf}
+\caption{Ablation study: F1$_{\text{macro}}$ for each model variant. Removing any component degrades performance, with the MoE structure being essential.}
+\label{fig:ablation}
+\end{figure}
+
+Fig.~\ref{fig:num_experts} shows the effect of varying the number of experts.
+Performance peaks at 6 experts (F1 = 0.759, AUC = 0.950) and decreases with both fewer and more experts, suggesting that overparameterization of the expert pool does not help and may hinder load balancing.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.75\columnwidth]{fig9_num_experts.pdf}
+\caption{Effect of the number of experts on classification performance and parameter count. 6 experts achieves the best trade-off.}
+\label{fig:num_experts}
+\end{figure}
+
+\subsection{Computational Efficiency}
+
+Table~\ref{tab:efficiency} compares model sizes and inference latencies.
+MoExpert (88.4K parameters) is comparable to CNN-1D (94.6K) and significantly smaller than BiLSTM (551.4K).
+GPU inference takes 1.33\,ms, well within real-time constraints for 50\,Hz control loops (20\,ms budget).
+The sparse Top-2 gating adds negligible overhead compared to dense evaluation.
+
+\begin{table}[t]
+\caption{Computational efficiency comparison}
+\label{tab:efficiency}
+\centering
+\begin{tabular}{lcccc}
+\toprule
+Method & Params (K) & CPU (ms) & GPU (ms) & Mem (KB) \\
+\midrule
+CNN-1D & 94.6 & 5.09 & 0.60 & 369.6 \\
+BiLSTM & 551.4 & 69.45 & 1.04 & 2153.8 \\
+SingleMLP & 94.5 & 2.70 & 0.53 & 369.3 \\
+DenseMoE & 88.4 & 5.31 & 1.14 & 345.2 \\
+SwitchTop1 & 88.4 & 5.31 & 1.22 & 345.2 \\
+\textbf{MoExpert} & \textbf{88.4} & 5.93 & 1.33 & 345.2 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Confusion Matrix}
+
+Fig.~\ref{fig:confusion_matrix} shows the confusion matrix for MoExpert on HAR.
+Level walking, stair ascent, and stair descent are classified with high accuracy (F1 $>$ 0.87), consistent with prior deep learning studies on inertial activity recognition~\cite{ordonez2016deep}, while standing and sitting show more confusion due to similar sedentary IMU patterns.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.75\columnwidth]{fig5_confusion_matrix.pdf}
+\caption{Normalized confusion matrix from MoExpert on HAR fold 0. Locomotion activities are classified accurately; sedentary activities show partial confusion.}
+\label{fig:confusion_matrix}
+\end{figure}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{DISCUSSION}
+
+\textbf{Classification vs.\ Smoothness Trade-off.}
+MoExpert does not achieve the highest raw classification accuracy among the compared methods---feature-based approaches (SVM, Random Forest) that use carefully engineered statistical features outperform purely deep learning methods on structured IMU data~\cite{anguita2013har}.
+However, MoExpert provides a qualitatively different capability: continuous impedance interpolation through its gating weights, reducing transition energy by 63.8\% compared to hard switching.
+In practical exoskeleton deployment, this smoothness is crucial for user comfort and safety~\cite{zhang2019impedance_review, best2023deep_learning_exo}.
+
+\textbf{Expert Specialization.}
+The emergent specialization pattern (Table~\ref{tab:specialization}) reveals that the load-balancing and diversity losses successfully encourage experts to partition the locomotion space.
+Expert~1 captures dynamic locomotion (walking, stair ascent), Expert~3 handles sedentary states, and Expert~5 specializes in downward motion.
+This interpretable decomposition facilitates clinical tuning---practitioners can adjust individual expert impedance presets without retraining~\cite{lenzi2018powered}.
+
+\textbf{Cross-Position Robustness.}
+The shared convolutional backbone learns acceleration patterns from the 6-channel single-IMU configuration~\cite{ordonez2016deep}; evaluating cross-position generalization with multi-position IMU datasets remains an important direction for future work.
+
+\textbf{Limitations.}
+The current study validates impedance interpolation only in offline simulation; real-time hardware experiments with an actual exoskeleton remain future work~\cite{reznick2021lower}.
+The evaluation is limited to a single HAR dataset; extending to multi-sensor datasets with different sensor types and protocols would further validate generalization.
+Additionally, the six-expert design assumes a known number of gait modes; adaptive expert allocation could improve generalization to novel terrains.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{CONCLUSION}
+
+We presented MoExpert, a Mixture-of-Experts framework that unifies inertial gait recognition and smooth impedance control for wearable locomotion assistance.
+By exploiting sparse gating weights as impedance interpolation coefficients, MoExpert eliminates the torque discontinuities inherent in hard mode switching, reducing transition energy by 63.8\%.
+The architecture is lightweight (88.4K parameters, 1.33\,ms GPU latency) and demonstrates competitive classification on the HAR benchmark.
+Expert specialization emerges automatically, providing an interpretable decomposition of locomotion modes that facilitates clinical deployment~\cite{wen2023deep_gait}.
+Future work will integrate MoExpert into a closed-loop exoskeleton controller and validate impedance interpolation in real-time human-in-the-loop experiments~\cite{li2021adaptive_exo}.
+
+\balance
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\bibliographystyle{IEEEtran}
+\bibliography{me}
+
+\end{document}

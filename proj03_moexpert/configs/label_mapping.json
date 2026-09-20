@@ -1,0 +1,8 @@
+{
+  "0": "level_walking",
+  "1": "stair_ascent",
+  "2": "stair_descent",
+  "3": "standing",
+  "4": "sitting",
+  "5": "jogging_running"
+}
